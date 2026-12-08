@@ -2,7 +2,9 @@
 import argparse
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
+import re
 import socket
 import socketserver
 import subprocess
@@ -21,6 +23,16 @@ MAX_RESERVE_ROWS = 16
 MAX_CHECKS = 8
 MAX_EXPECTED = 32_010_000
 MAX_REVISION = (1 << 31) - 1
+
+# Durable capture/archive handoff (--store DIR).
+RAW_RANGE = 1_000_000
+MAX_SEQ = (1 << 31) - 1
+STORE_CAPACITY = 512
+MAX_ARCHIVE_PAGE = 32
+STORE_STATE_FILE = 'store.json'
+STORE_TMP_FILE = 'store.json.tmp'
+STORE_KEYS = ('capture', 'archive_open', 'archive_page', 'archive_ack')
+CRASH_SPEC_RE = re.compile(r'^(?P<kind>capture|ack):(?P<num>\d+):(?P<phase>before|after)$')
 
 
 class Rejected(ValueError):
@@ -495,6 +507,287 @@ class Normalizer:
             worker.close()
 
 
+def parse_crash_spec(spec):
+    match = CRASH_SPEC_RE.match(spec)
+    if match is None:
+        raise ValueError(f'invalid --crash-at specification: {spec!r}')
+    return match.group('kind'), int(match.group('num')), match.group('phase')
+
+
+class Store:
+    """Durable, restart-safe capture receipt log with archive windows.
+
+    All committed state lives in one atomically replaced JSON snapshot inside
+    ``directory`` (plus a transient ``store.json.tmp`` that is renamed away on
+    every commit).  The logical size of the directory therefore stays well
+    under the 96 KiB bound even at the 512-record capacity.
+    """
+
+    def __init__(self, directory, crash_specs=(), normalizer=None):
+        self.dir = Path(directory)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.state_path = self.dir / STORE_STATE_FILE
+        self.tmp_path = self.dir / STORE_TMP_FILE
+        self.crashes = [parse_crash_spec(spec) for spec in crash_specs]
+        self.normalizer = normalizer
+        self.lock = Lock()
+        # Sequence numbers whose capture computation/commit is still in flight.
+        self.inflight = set()
+        # Every sequence <= archived_through has been acknowledged and purged.
+        self.archived_through = 0
+        # The most recently acknowledged window [F, T], kept so a duplicate
+        # ack of that exact window can return the original result.
+        self.last_ack = None
+        # The one open (unacknowledged) archive window, or None.
+        self.window = None  # {'f': F, 't': T, 'd': delivered_through}
+        # Committed receipts in ascending seq, covering exactly the contiguous
+        # range [archived_through + 1, tail].
+        self.records = []
+        self._load()
+        # A temp file can only survive a kill outside the defined crash points
+        # (or a failed write); it is never committed state and is removed.
+        try:
+            self.tmp_path.unlink()
+        except FileNotFoundError:
+            pass
+
+    # ---- persistence -----------------------------------------------------------------
+
+    def _load(self):
+        if not self.state_path.exists():
+            return
+        with self.state_path.open('r', encoding='utf-8') as handle:
+            data = json.load(handle)
+        if type(data) is not dict or data.get('version') != 1:
+            raise Rejected('corrupt store state file')
+        self.archived_through = int(data.get('archived_through', 0))
+        last_ack = data.get('last_ack')
+        if type(last_ack) is list and len(last_ack) == 2 and all(type(x) is int for x in last_ack):
+            self.last_ack = [last_ack[0], last_ack[1]]
+        window = data.get('window')
+        if type(window) is dict and all(key in window for key in ('f', 't', 'd')):
+            self.window = {'f': int(window['f']), 't': int(window['t']), 'd': int(window['d'])}
+        records = []
+        for row in data.get('records', []):
+            records.append({
+                'n': int(row['n']), 'v': int(row['v']),
+                'r': int(row['r']), 'c': int(row['c']),
+            })
+        records.sort(key=lambda row: row['n'])
+        self.records = records
+
+    def _state_dict(self):
+        return {
+            'version': 1,
+            'archived_through': self.archived_through,
+            'last_ack': self.last_ack,
+            'window': self.window,
+            'records': self.records,
+        }
+
+    def _persist_locked(self):
+        """Atomically and durably replace the snapshot. Caller holds self.lock."""
+        payload = json.dumps(self._state_dict(), separators=(',', ':'), ensure_ascii=False)
+        with self.tmp_path.open('w', encoding='utf-8') as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(self.tmp_path, self.state_path)
+        directory_fd = os.open(self.dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+
+    def _crash_point(self, kind, number, phase):
+        for crash_kind, crash_num, crash_phase in self.crashes:
+            if crash_kind == kind and crash_num == number and crash_phase == phase:
+                sys.stderr.write(
+                    f'[store] crash-at {kind}:{number}:{phase}: SIGKILL front end\n')
+                sys.stderr.flush()
+                os.kill(os.getpid(), signal.SIGKILL)
+                # SIGKILL is unblockable and terminates immediately; this only
+                # runs if the signal delivery somehow did not kill the process.
+                time.sleep(5)
+                raise RuntimeError('SIGKILL crash point did not terminate the process')
+
+    # ---- dispatch --------------------------------------------------------------------
+
+    @classmethod
+    def is_store_message(cls, message):
+        return isinstance(message, dict) and any(key in message for key in STORE_KEYS)
+
+    def dispatch(self, message):
+        if 'capture' in message:
+            return self.capture(message)
+        if 'archive_open' in message:
+            return self.archive_open(message)
+        if 'archive_page' in message:
+            return self.archive_page(message)
+        if 'archive_ack' in message:
+            return self.archive_ack(message)
+        return {'error': 'invalid store request'}
+
+    @staticmethod
+    def _receipt(row):
+        return {'seq': row['n'], 'raw': row['v'],
+                'revision': row['r'], 'corrected': row['c']}
+
+    # ---- capture ---------------------------------------------------------------------
+
+    def capture(self, message):
+        if set(message) != {'capture', 'raw'}:
+            return {'error': 'invalid store request'}
+        number, value = message['capture'], message['raw']
+        if type(number) is not int or type(value) is not int:
+            return {'error': 'invalid store request'}
+        if not 1 <= number <= MAX_SEQ or not -RAW_RANGE <= value <= RAW_RANGE:
+            return {'error': 'invalid store request'}
+
+        with self.lock:
+            if number <= self.archived_through:
+                return {'error': 'already archived'}
+            index = number - self.archived_through - 1
+            if 0 <= index < len(self.records) and self.records[index]['n'] == number:
+                row = self.records[index]
+                if row['v'] == value:
+                    # Durable retry of a still-pending receipt: return the exact
+                    # original worker result without recomputing.
+                    return self._receipt(row)
+                return {'error': 'sequence conflict'}
+            tail = self.records[-1]['n'] if self.records else self.archived_through
+            if number != tail + 1:
+                return {'error': 'sequence gap'}
+            if len(self.records) >= STORE_CAPACITY:
+                return {'error': 'store full'}
+            if number in self.inflight:
+                return {'error': 'capture busy'}
+            self.inflight.add(number)
+
+        try:
+            try:
+                computed = self.normalizer.reading({'raw': value})
+            except (Rejected, EOFError, OSError, KeyError):
+                # The worker (or its framing) failed: no receipt is committed
+                # and the sequence stays reusable.
+                return {'error': 'worker unavailable'}
+
+            # Fault injection point: worker result is known, the reading is
+            # not committed yet.
+            self._crash_point('capture', number, 'before')
+
+            row = {
+                'n': number,
+                'v': value,
+                'r': computed['revision'],
+                'c': computed['corrected'],
+            }
+            with self.lock:
+                self.records.append(row)
+                self._persist_locked()
+            # Fault injection point: the commit is durable, the reply is not
+            # sent yet.
+            self._crash_point('capture', number, 'after')
+            return self._receipt(row)
+        finally:
+            with self.lock:
+                self.inflight.discard(number)
+
+    # ---- archive windows --------------------------------------------------------------
+
+    def archive_open(self, message):
+        if set(message) != {'archive_open'} or message['archive_open'] is not True:
+            return {'error': 'invalid store request'}
+        with self.lock:
+            if self.window is not None:
+                # An unacknowledged window is fixed for the life of the
+                # logical archiver and is never widened by new captures or a
+                # process restart.
+                return {'from': self.window['f'], 'through': self.window['t']}
+            tail = self.records[-1]['n'] if self.records else self.archived_through
+            if tail <= self.archived_through:
+                return {'empty': True}
+            first = self.archived_through + 1
+            through = tail
+            self.window = {'f': first, 't': through, 'd': first - 1}
+            self._persist_locked()
+            return {'from': first, 'through': through}
+
+    def archive_page(self, message):
+        if set(message) != {'archive_page'}:
+            return {'error': 'invalid store request'}
+        spec = message['archive_page']
+        if type(spec) is not list or len(spec) != 4:
+            return {'error': 'invalid store request'}
+        first, through, after, limit = spec
+        if any(type(item) is not int for item in (first, through, after, limit)):
+            return {'error': 'invalid store request'}
+        if not (1 <= first <= through <= MAX_SEQ):
+            return {'error': 'invalid store request'}
+        if not 1 <= limit <= MAX_ARCHIVE_PAGE:
+            return {'error': 'invalid store request'}
+        if not first - 1 <= after <= through:
+            return {'error': 'invalid store request'}
+
+        with self.lock:
+            window = self.window
+            if window is None or (first, through) != (window['f'], window['t']):
+                return {'error': 'unknown window'}
+            # The persisted delivery frontier is the contiguous prefix already
+            # handed out (window['d']).  A cursor beyond it skips unissued rows.
+            if after > window['d']:
+                return {'error': 'page gap'}
+
+            end = min(after + limit, through)
+            rows = []
+            for number in range(after + 1, end + 1):
+                index = number - self.archived_through - 1
+                if 0 <= index < len(self.records):
+                    row = self.records[index]
+                    if row['n'] == number:
+                        rows.append(self._receipt(row))
+            if end > window['d']:
+                window['d'] = end
+                # Delivery progress is durable before the page reply goes out.
+                self._persist_locked()
+            return {'rows': rows}
+
+    def archive_ack(self, message):
+        if set(message) != {'archive_ack'}:
+            return {'error': 'invalid store request'}
+        spec = message['archive_ack']
+        if type(spec) is not list or len(spec) != 2:
+            return {'error': 'invalid store request'}
+        first, through = spec
+        if type(first) is not int or type(through) is not int:
+            return {'error': 'invalid store request'}
+        if not 1 <= first <= through <= MAX_SEQ:
+            return {'error': 'invalid store request'}
+
+        with self.lock:
+            window = self.window
+            if window is not None and first == window['f'] and through == window['t']:
+                if window['d'] < window['t']:
+                    return {'error': 'archive incomplete'}
+                # Durable archival commit: advance the watermark, release the
+                # whole window's quota and purge its receipts from the snapshot.
+                self.archived_through = through
+                self.last_ack = [first, through]
+                self.window = None
+                self.records = [row for row in self.records if row['n'] > through]
+                self._persist_locked()
+                committed_through = through
+            elif self.last_ack is not None and self.last_ack == [first, through]:
+                # Idempotent retry of the most recently archived window; the
+                # current (possibly newer) window is untouched.
+                return {'archived_through': through}
+            else:
+                return {'error': 'unknown window'}
+
+        self._crash_point('ack', committed_through, 'after')
+        return {'archived_through': committed_through}
+
+
 class Session(socketserver.BaseRequestHandler):
     timeout = TIMEOUT * 2
 
@@ -514,6 +807,7 @@ class Session(socketserver.BaseRequestHandler):
 
     def handle(self):
         normalizer = self.server.normalizer
+        store = getattr(self.server, 'store', None)
         batch = None
         prebuffer = b''
         while True:
@@ -524,7 +818,9 @@ class Session(socketserver.BaseRequestHandler):
                     normalizer.cancel_batch(batch)
                 return
             try:
-                if batch is None:
+                if batch is None and store is not None and Store.is_store_message(message):
+                    reply = store.dispatch(message)
+                elif batch is None:
                     reply = normalizer.dispatch(message, self)
                     batch = self.batch
                 else:
@@ -586,10 +882,30 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('socket', type=Path)
     parser.add_argument('--worker', type=Path, default=Path(__file__).with_name('worker.py'))
+    parser.add_argument('--store', type=Path, default=None,
+                        help='persistent directory for the capture/archive handoff mode')
+    parser.add_argument('--crash-at', action='append', default=[], metavar='SPEC',
+                        help='SIGKILL the front end at capture:N:before|after or ack:T:after; repeatable')
     args = parser.parse_args()
+    for spec in args.crash_at:
+        try:
+            parse_crash_spec(spec)
+        except ValueError as exc:
+            parser.error(str(exc))
+
+    # A restart may reuse the same socket path; the kernel leaves the bound
+    # pathname behind after the previous process is killed or stopped.
+    try:
+        args.socket.unlink()
+    except FileNotFoundError:
+        pass
+
     with socketserver.ThreadingUnixStreamServer(str(args.socket), Session) as server:
         server.daemon_threads = True
         server.normalizer = Normalizer(args.worker)
+        server.store = None
+        if args.store is not None:
+            server.store = Store(args.store, args.crash_at, normalizer=server.normalizer)
 
         # serve_forever runs on a helper thread; the main thread waits for a
         # stop signal so Normalizer.close executes on the main thread and can
@@ -606,6 +922,10 @@ def main():
             server.shutdown()
             server.server_close()
             server.normalizer.close()
+            try:
+                args.socket.unlink()
+            except OSError:
+                pass
 
 
 if __name__ == '__main__':
