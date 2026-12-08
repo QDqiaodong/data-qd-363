@@ -1,4 +1,5 @@
 """Synthetic gauge readings and synchronization for real worker processes."""
+import os
 from contextlib import contextmanager
 from pathlib import Path
 import select
@@ -21,16 +22,24 @@ def wait_file(path):
 
 
 @contextmanager
-def service():
+def service(worker=None, env=None, control_dir=False):
     # A short path also fits the smaller Unix socket address limit on macOS.
     with TemporaryDirectory(prefix='norm-', dir='/tmp') as temp:
         folder = Path(temp)
         entry = Path(__file__).resolve().with_name('normalizer.py')
-        command = [sys.executable, '-B', str(entry), str(folder / 'service.sock'), '--worker', str(Path(__file__).resolve())]
-        with subprocess.Popen(command, cwd=folder, stdout=subprocess.PIPE) as process:
+        command = [sys.executable, '-B', str(entry), str(folder / 'service.sock'),
+                   '--worker', str(worker or Path(__file__).resolve())]
+        child_env = dict(os.environ)
+        if control_dir:
+            child_env['TRIAL_CONTROL_DIR'] = str(folder)
+        if env:
+            child_env.update(env)
+        with subprocess.Popen(command, cwd=folder, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, env=child_env) as process:
             try:
                 if not select.select([process.stdout], [], [], 4)[0] or process.stdout.readline() != b'ready\n':
                     raise RuntimeError('front end did not become ready')
+                (folder / 'service.pid').write_text(str(process.pid))
                 yield folder
             finally:
                 process.terminate()
