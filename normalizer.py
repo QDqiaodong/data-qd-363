@@ -34,7 +34,11 @@ STORE_CAPACITY = 512
 MAX_ARCHIVE_PAGE = 32
 STORE_STATE_FILE = 'store.json'
 STORE_TMP_FILE = 'store.json.tmp'
-STORE_KEYS = ('capture', 'archive_open', 'archive_page', 'archive_ack')
+STORE_KEYS = ('capture', 'capture_start', 'capture_result', 'capture_cancel',
+              'archive_open', 'archive_page', 'archive_ack')
+TICKET_START_KEY = 'capture_start'
+TICKET_RESULT_KEY = 'capture_result'
+TICKET_CANCEL_KEY = 'capture_cancel'
 CRASH_SPEC_RE = re.compile(r'^(?P<kind>capture|ack):(?P<num>\d+):(?P<phase>before|after)$')
 
 # Trusted-instrument volume audit over a local FIFO (audit_fifo request).
@@ -422,6 +426,11 @@ class VolumeReader:
 class Worker:
     def __init__(self, entry, revision, gain, bias, timeout=TIMEOUT, on_spawn=None):
         self.revision = revision
+        # The calibration parameters this worker was spawned with; a revocable
+        # capture accepted under this calibration snapshots them to spawn its
+        # own private worker of the same active revision.
+        self.gain = gain
+        self.bias = bias
         self.active = 0
         self.batch_refs = 0
         self.lock = Lock()
@@ -523,6 +532,10 @@ class Normalizer:
         # held only across FIFO setup/teardown; the blocking volume read runs
         # without it so status/raw sessions are never stalled.
         self.audit_busy = False
+        # Back-reference to the durable store in --store mode; the hot-update
+        # path consults it so a calibration revision application can be turned
+        # away with ``capture busy`` while a revocable ticket is open.
+        self.store = None
 
     def _spawn(self, revision, gain, bias, timeout=TIMEOUT):
         return Worker(self.entry, revision, gain, bias, timeout, on_spawn=self._track_worker)
@@ -630,6 +643,11 @@ class Normalizer:
         revision, gain, bias = (message[field] for field in fields)
         if not 0 < revision <= MAX_REVISION or not -32 <= gain <= 32 or not -10000 <= bias <= 10000:
             raise Rejected('calibration fields outside supported range')
+        if self.store is not None and self.store.calibration_update_busy():
+            # A revocable capture (and its winding-down computation) owns the
+            # extra worker slot; publishing a new calibration now could push the
+            # live-worker count past two or race the ticket's snapshot.
+            return {'error': 'capture busy'}
         if 'checks' not in message:
             return self.replace_legacy(revision, gain, bias)
         checks = valid_checks(message['checks'])
@@ -851,6 +869,39 @@ def parse_crash_spec(spec):
     return match.group('kind'), int(match.group('num')), match.group('phase')
 
 
+class CaptureTicket:
+    """One revocable capture accepted by ``capture_start``.
+
+    The ticket identity is a process-local monotonic positive integer.  The
+    ticket keeps the single most recently accepted capture; accepting a newer
+    ticket retires this one to ``unknown capture``.  State transitions are
+    guarded by the owning ``Store.lock``; the worker computation itself runs on
+    a dedicated thread (and a private worker process) outside that lock.
+
+    States:
+
+    * ``pending``   - accepted; the worker call is running (or queued/spawning)
+    * ``committed`` - the durable receipt is appended and fsynced
+    * ``cancelled`` - ``capture_cancel`` won the commit race
+    * ``failed``    - the worker computation failed; the sequence is reusable
+    """
+
+    PENDING = 'pending'
+    COMMITTED = 'committed'
+    CANCELLED = 'cancelled'
+    FAILED = 'failed'
+
+    def __init__(self, ticket_id, seq, value, calibration):
+        self.tid = ticket_id
+        self.seq = seq
+        self.value = value
+        self.calibration = calibration  # (revision, gain, bias) at acceptance
+        self.state = self.PENDING
+        self.receipt = None
+        self.thread = None
+        self.worker = None
+
+
 class Store:
     """Durable, restart-safe capture receipt log with archive windows.
 
@@ -870,6 +921,13 @@ class Store:
         self.lock = Lock()
         # Sequence numbers whose capture computation/commit is still in flight.
         self.inflight = set()
+        # Revocable capture tickets.  Only the most recently accepted ticket
+        # is retained; the counter is monotonic for the life of the process so
+        # ticket numbers are never reused.  Tickets are intentionally not
+        # persisted: after a restart the durable records reconcile retries via
+        # the original ``capture`` command.
+        self.ticket_counter = 0
+        self.ticket = None
         # Every sequence <= archived_through has been acknowledged and purged.
         self.archived_through = 0
         # The most recently acknowledged window [F, T], kept so a duplicate
@@ -955,6 +1013,12 @@ class Store:
         return isinstance(message, dict) and any(key in message for key in STORE_KEYS)
 
     def dispatch(self, message):
+        if TICKET_START_KEY in message:
+            return self.capture_start(message)
+        if TICKET_RESULT_KEY in message:
+            return self.capture_result(message)
+        if TICKET_CANCEL_KEY in message:
+            return self.capture_cancel(message)
         if 'capture' in message:
             return self.capture(message)
         if 'archive_open' in message:
@@ -964,6 +1028,29 @@ class Store:
         if 'archive_ack' in message:
             return self.archive_ack(message)
         return {'error': 'invalid store request'}
+
+    def calibration_update_busy(self):
+        """Whether a hot calibration application must be refused right now.
+
+        A revocable ticket owns one private worker for its lifetime; while it is
+        pending, or while a cancelled ticket's worker call is still winding
+        down (the stall may only end when the peer releases the worker), a new
+        calibration version would compete for the two-worker budget and for
+        the ticket's accepted calibration snapshot.
+        """
+        ticket = self.ticket
+        if ticket is None:
+            return False
+        if ticket.state == CaptureTicket.PENDING:
+            return True
+        thread = ticket.thread
+        if ticket.state == CaptureTicket.CANCELLED and thread is not None and thread.is_alive():
+            return True
+        return False
+
+    @staticmethod
+    def _valid_ticket_id(value):
+        return type(value) is int and value >= 1
 
     @staticmethod
     def _receipt(row):
@@ -999,6 +1086,14 @@ class Store:
                 return {'error': 'store full'}
             if number in self.inflight:
                 return {'error': 'capture busy'}
+            ticket = self.ticket
+            if (ticket is not None and ticket.seq == number
+                    and ticket.state == CaptureTicket.PENDING):
+                # A revocable capture still owns this sequence; a plain retry
+                # for the same number observes the same busy symptom as a
+                # computing capture.  A cancelled ticket has released the
+                # sequence (its late result is discarded by the ticket thread).
+                return {'error': 'capture busy'}
             self.inflight.add(number)
 
         try:
@@ -1029,6 +1124,180 @@ class Store:
         finally:
             with self.lock:
                 self.inflight.discard(number)
+
+    # ---- revocable capture tickets ---------------------------------------------------
+
+    def _validate_start(self, message):
+        """Validate ``{"capture_start":[N,V]}``; return ``(N, V)`` or None."""
+        if set(message) != {TICKET_START_KEY}:
+            return None
+        spec = message[TICKET_START_KEY]
+        if type(spec) is not list or len(spec) != 2:
+            return None
+        number, value = spec
+        if type(number) is not int or type(value) is not int:
+            return None
+        if not 1 <= number <= MAX_SEQ or not -RAW_RANGE <= value <= RAW_RANGE:
+            return None
+        return number, value
+
+    def capture_start(self, message):
+        validated = self._validate_start(message)
+        if validated is None:
+            return {'error': 'invalid store request'}
+        number, value = validated
+
+        with self.lock:
+            # The sequence/quota/conflict rules are exactly those of capture;
+            # whenever the original command would answer with an existing
+            # receipt or a hard error, capture_start returns that same result.
+            if number <= self.archived_through:
+                return {'error': 'already archived'}
+            index = number - self.archived_through - 1
+            if 0 <= index < len(self.records) and self.records[index]['n'] == number:
+                row = self.records[index]
+                if row['v'] == value:
+                    return self._receipt(row)
+                return {'error': 'sequence conflict'}
+            tail = self.records[-1]['n'] if self.records else self.archived_through
+            if number != tail + 1:
+                return {'error': 'sequence gap'}
+            if len(self.records) >= STORE_CAPACITY:
+                return {'error': 'store full'}
+            if number in self.inflight:
+                return {'error': 'capture busy'}
+            current_ticket = self.ticket
+            if current_ticket is not None:
+                if current_ticket.state == CaptureTicket.PENDING:
+                    # Only one not-yet-closed ticket is accepted service-wide.
+                    return {'error': 'capture busy'}
+                if (current_ticket.state == CaptureTicket.CANCELLED
+                        and current_ticket.thread is not None
+                        and current_ticket.thread.is_alive()):
+                    # The previous cancellation's worker call has not finished
+                    # winding down (e.g. the worker is still parked on a half
+                    # reply); spawning another ticket worker would threaten the
+                    # two-live-worker ceiling.
+                    return {'error': 'capture busy'}
+            normalizer = self.normalizer
+            if normalizer is not None and (
+                    normalizer.trial is not None or normalizer.retired is not None):
+                # A verified trial owns a candidate worker and a previous
+                # generation may still be draining on the retired worker; the
+                # extra ticket worker is refused until those settle.
+                return {'error': 'capture busy'}
+            # Snapshot the calibration active at acceptance.  The ticket's
+            # private worker is spawned with exactly this revision/gain/bias
+            # and the configured --worker entry supplies the real result.
+            if normalizer is not None:
+                with normalizer.lock:
+                    active = normalizer.current
+                    calibration = (active.revision, active.gain, active.bias)
+            else:
+                calibration = (1, 1, 0)
+            self.ticket_counter += 1
+            ticket = CaptureTicket(self.ticket_counter, number, value, calibration)
+            self.ticket = ticket
+
+        thread = threading.Thread(
+            target=self._run_capture_ticket, args=(ticket,), daemon=True)
+        ticket.thread = thread
+        thread.start()
+        return {'started': ticket.tid}
+
+    def capture_result(self, message):
+        if set(message) != {TICKET_RESULT_KEY} or not self._valid_ticket_id(
+                message.get(TICKET_RESULT_KEY)):
+            return {'error': 'invalid store request'}
+        ticket_id = message[TICKET_RESULT_KEY]
+        with self.lock:
+            ticket = self.ticket
+            if ticket is None or ticket.tid != ticket_id:
+                # Unknown id, an id replaced by a newer accepted ticket, or an
+                # id from before a restart (tickets are process-local).
+                return {'error': 'unknown capture'}
+            if ticket.state == CaptureTicket.PENDING:
+                return {'pending': True}
+            if ticket.state == CaptureTicket.COMMITTED:
+                return ticket.receipt
+            if ticket.state == CaptureTicket.CANCELLED:
+                return {'error': 'capture cancelled'}
+            return {'error': 'worker unavailable'}
+
+    def capture_cancel(self, message):
+        if set(message) != {TICKET_CANCEL_KEY} or not self._valid_ticket_id(
+                message.get(TICKET_CANCEL_KEY)):
+            return {'error': 'invalid store request'}
+        ticket_id = message[TICKET_CANCEL_KEY]
+        with self.lock:
+            ticket = self.ticket
+            if ticket is None or ticket.tid != ticket_id:
+                return {'error': 'unknown capture'}
+            if ticket.state == CaptureTicket.CANCELLED:
+                # Idempotent replay of the cancellation verdict.
+                return {'cancelled': ticket.tid}
+            if ticket.state in (CaptureTicket.COMMITTED, CaptureTicket.FAILED):
+                # The durable commit (or the worker failure) already closed it.
+                return {'error': 'capture finished'}
+            # Cancel wins the race against the ticket's durable commit: the
+            # runner re-checks this state under the same lock before appending.
+            ticket.state = CaptureTicket.CANCELLED
+            return {'cancelled': ticket.tid}
+
+    def _run_capture_ticket(self, ticket):
+        """Background worker call + commit race for one accepted ticket."""
+        worker = None
+        try:
+            normalizer = self.normalizer
+            revision, gain, bias = ticket.calibration
+            if normalizer is None:
+                raise RuntimeError('no normalizer configured')
+            # A private worker for this ticket isolates a stalled half-reply
+            # from the active worker and its serialized request stream (which
+            # registered batches and ordinary raw sessions keep using).
+            worker = normalizer._spawn(revision, gain, bias)
+            ticket.worker = worker
+            try:
+                computed = worker.read(ticket.value)
+            except (Rejected, EOFError, OSError, KeyError, ValueError):
+                with self.lock:
+                    if ticket.state == CaptureTicket.PENDING:
+                        ticket.state = CaptureTicket.FAILED
+                return
+            corrected = computed.get('corrected') if type(computed) is dict else None
+            result_revision = computed.get('revision') if type(computed) is dict else None
+            if type(corrected) is not int or type(result_revision) is not int:
+                with self.lock:
+                    if ticket.state == CaptureTicket.PENDING:
+                        ticket.state = CaptureTicket.FAILED
+                return
+            row = {
+                'n': ticket.seq,
+                'v': ticket.value,
+                'r': result_revision,
+                'c': corrected,
+            }
+            with self.lock:
+                if ticket.state == CaptureTicket.CANCELLED:
+                    # Cancellation won: this late answer is never committed and
+                    # cannot be matched to any other request.
+                    return
+                if ticket.state != CaptureTicket.PENDING:
+                    return
+                self.records.append(row)
+                self._persist_locked()
+                ticket.receipt = self._receipt(row)
+                ticket.state = CaptureTicket.COMMITTED
+        except Exception:
+            with self.lock:
+                if ticket.state == CaptureTicket.PENDING:
+                    ticket.state = CaptureTicket.FAILED
+        finally:
+            if worker is not None:
+                try:
+                    worker.close()
+                except Exception:
+                    pass
 
     # ---- archive windows --------------------------------------------------------------
 
@@ -1243,6 +1512,9 @@ def main():
         server.store = None
         if args.store is not None:
             server.store = Store(args.store, args.crash_at, normalizer=server.normalizer)
+            # Lets the hot-update path refuse calibration applications while a
+            # revocable ticket is open or winding down.
+            server.normalizer.store = server.store
 
         # serve_forever runs on a helper thread; the main thread waits for a
         # stop signal so Normalizer.close executes on the main thread and can
