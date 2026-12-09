@@ -33,6 +33,49 @@ Archive: `{"archive_open":true}` freezes the window from the earliest unarchived
 
 `test_store.py` drives the store over real subprocesses, including the crash/restart handoff, the 512-record boundary, page gaps and coexistence with verified trials and reserved batches. A separate black-box acceptance driver lives outside the repository at `/workspace/acceptance/run_acceptance.py` (with `run_edge.py` for the protocol edge matrix).
 
+## Trusted-instrument LQ01 volume audit (`audit_fifo`)
+
+An operator session can collect one full offline volume from a trusted local
+instrument over an exclusive FIFO. Send
+`{"audit_fifo":"/path","profiles":[[gain,bias,tolerance],…],"run":K,"coverage":M}`
+where `profiles` holds 1–8 triples (`gain` 1–32, `bias` −10000–10000,
+`tolerance` 0–64,020,000), `K` is 2–32 and `M` is 1–524,288, all integers.
+Malformed fields or a path that is not a readable FIFO return
+`{"error":"invalid audit request"}`. Only one volume is ingested service-wide;
+a second well-formed request while one is in progress returns
+`{"error":"audit busy"}`. The blocking read runs on the session thread without
+holding the service lock, so independent `status`/`raw` sessions still answer
+within 400 ms while a device is paused.
+
+The device opens the FIFO once, writes one ASCII-`LQ01` volume and closes its
+write end: a `D` segment is the tag, a little-endian unsigned 16-bit sample
+count (1–4096) and that many `int32 raw, int32 standard` pairs (raw within the
+`raw` reading range, `|standard| <= 32,010,000`); a `G` segment is the tag plus
+a positive unsigned 32-bit outage slot count; the `E` trailer is the tag, one
+profile-index byte and an unsigned 32-bit total slot count, after which the
+write end must close. Slots are 1-based (each sample one slot, each outage its
+declared count), at least one pair is required and the valid total is at most
+1,048,576 slots and must equal the trailer. Read boundaries may fall on any
+byte. A writer that closes before the volume is complete yields
+`{"error":"incomplete volume"}`; any structural/value violation, a trailer
+mismatch or bytes after the trailer yields `{"error":"invalid volume"}`. Both
+errors carry no quality verdict and leave the session ready for the next
+volume.
+
+A complete volume returns
+`{"volume":{"profile":I,"pairs":P,"missing":G},"decision":D,"first_run":S}`.
+The trailer-selected profile compares `raw*gain+bias` against the standard
+channel; only an absolute error strictly greater than the profile tolerance is
+out of tolerance. The first slot starting a run of `K` consecutive
+out-of-tolerance samples is `S` with decision `hold`; ordinary data-segment
+ends do not break a run, while outage slots and in-tolerance samples do. With
+no such run `S` is `null`, and the decision is `release` only when at least `M`
+negative and `M` non-negative raw samples were seen, otherwise `repeat`. The
+audit never changes the active calibration, writes no data file and spawns no
+process; the streaming parser keeps the RSS increment of a maximum-slot volume
+under 12 MiB. `test_audit.py` drives the full acceptance matrix against the
+real front end, using `audit_io.py` to build volumes and emulate FIFO devices.
+
 The socket is for trusted local acquisition and operator clients. The front end serializes each worker's request stream and runs candidate trials on a dedicated thread so status and ordinary readings are never blocked. It reports unexpected worker loss as unavailable. Use a fresh socket path for each service run. Python 3.11 on POSIX, standard library only.
 
 ```sh

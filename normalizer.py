@@ -5,8 +5,11 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import socket
 import socketserver
+import stat as stat_module
+import struct
 import subprocess
 import sys
 import signal
@@ -34,6 +37,23 @@ STORE_TMP_FILE = 'store.json.tmp'
 STORE_KEYS = ('capture', 'archive_open', 'archive_page', 'archive_ack')
 CRASH_SPEC_RE = re.compile(r'^(?P<kind>capture|ack):(?P<num>\d+):(?P<phase>before|after)$')
 
+# Trusted-instrument volume audit over a local FIFO (audit_fifo request).
+AUDIT_MAGIC = b'LQ01'
+MAX_PROFILES = 8
+MAX_GAIN = 32
+MAX_BIAS = 10_000
+MAX_TOLERANCE = 64_020_000
+MIN_RUN = 2
+MAX_RUN = 32
+MIN_COVERAGE = 1
+MAX_COVERAGE = 524_288
+MAX_VOLUME_SAMPLES = 4096
+MAX_VOLUME_SLOTS = 1_048_576
+MAX_STANDARD_READING = 32_010_000
+AUDIT_FIFO_CHUNK = 65_536
+# Kept well under the 400 ms budget so peer disconnects are noticed promptly.
+AUDIT_POLL_MS = 100
+
 
 class Rejected(ValueError):
     pass
@@ -41,6 +61,14 @@ class Rejected(ValueError):
 
 class TrialFailed(Exception):
     pass
+
+
+class IncompleteVolume(Exception):
+    """The writer closed before every declared volume byte arrived."""
+
+
+class InvalidVolume(Exception):
+    """A complete stream violated the LQ01 volume contract."""
 
 
 def put(stream, data):
@@ -124,6 +152,271 @@ def valid_checks(value):
             return None
         checks.append((raw, expected))
     return checks
+
+
+def valid_audit_request(message):
+    """Validate an ``audit_fifo`` request and return its fields, or None."""
+    if type(message) is not dict or set(message) != {
+            'audit_fifo', 'profiles', 'run', 'coverage'}:
+        return None
+    fifo, profiles, run, coverage = (
+        message['audit_fifo'], message['profiles'],
+        message['run'], message['coverage'])
+    if type(fifo) is not str or not fifo:
+        return None
+    if type(run) is not int or not MIN_RUN <= run <= MAX_RUN:
+        return None
+    if type(coverage) is not int or not MIN_COVERAGE <= coverage <= MAX_COVERAGE:
+        return None
+    if type(profiles) is not list or not 1 <= len(profiles) <= MAX_PROFILES:
+        return None
+    normalized = []
+    for profile in profiles:
+        if type(profile) is not list or len(profile) != 3:
+            return None
+        gain, bias, tolerance = profile
+        if type(gain) is not int or not 1 <= gain <= MAX_GAIN:
+            return None
+        if type(bias) is not int or not -MAX_BIAS <= bias <= MAX_BIAS:
+            return None
+        if type(tolerance) is not int or not 0 <= tolerance <= MAX_TOLERANCE:
+            return None
+        normalized.append((gain, bias, tolerance))
+    return fifo, normalized, run, coverage
+
+
+def readable_fifo(path):
+    try:
+        info = os.stat(path)
+    except OSError:
+        return False
+    return stat_module.S_ISFIFO(info.st_mode) and os.access(path, os.R_OK)
+
+
+class VolumeReader:
+    """Streaming parser for one LQ01 binary volume read from a local FIFO.
+
+    The volume is evaluated as its bytes arrive so a maximum-size volume is
+    handled with constant extra memory: only the per-profile run state is
+    retained, never the sample pairs themselves. Read boundaries may fall on
+    any byte.
+    """
+
+    def __init__(self, fd, profiles, run, coverage, session=None):
+        self.fd = fd
+        self.profiles = profiles
+        self.run = run
+        self.coverage = coverage
+        self.session = session
+        self.buffer = bytearray()
+        self.offset = 0
+        self.eof = False
+        # On Linux poll cannot tell a writer-less FIFO from an idle connected
+        # writer apart (both time out cleanly); a HUP only appears once a
+        # writer has connected and gone. Before the first byte every HUP is
+        # therefore an open-then-close with no data, while later HUPs end the
+        # volume normally.
+        self.awaiting_writer = True
+        self.pairs = 0
+        self.missing = 0
+        self.slots = 0
+        self.negative = 0
+        self.nonnegative = 0
+        # Per-profile run tracking, indexed exactly like the request profiles:
+        # (current consecutive out-of-tolerance length, first K-run start
+        # slot, whether such a run has ever occurred in this volume).
+        self.streaks = [[0, None, False] for _ in profiles]
+
+    # ---- byte-oriented FIFO input -----------------------------------------------------
+
+    def _fill(self, minimum):
+        """Top the buffer up until ``minimum`` bytes are available or EOF."""
+        while self.offset + minimum > len(self.buffer):
+            if self.eof:
+                raise IncompleteVolume
+            poller = select.poll()
+            poller.register(self.fd, select.POLLIN)
+            ready = dict(poller.poll(AUDIT_POLL_MS))
+            if self.session is not None and self.session._peer_closed_raw():
+                # The operator connection went away mid-volume; release the
+                # audit slot instead of waiting for the device to finish.
+                raise EOFError('audit session closed')
+            flags = ready.get(self.fd, 0)
+            if flags & select.POLLIN:
+                try:
+                    chunk = os.read(self.fd, AUDIT_FIFO_CHUNK)
+                except BlockingIOError:
+                    chunk = b''
+                except OSError as exc:
+                    raise InvalidVolume(str(exc))
+                if chunk:
+                    self.awaiting_writer = False
+                    self.buffer.extend(chunk)
+                    # The parser only ever looks near the head; drop consumed
+                    # bytes so even a malformed oversized stream cannot grow
+                    # the buffer without bound while the writer stays open.
+                    if self.offset >= AUDIT_FIFO_CHUNK:
+                        del self.buffer[:self.offset]
+                        self.offset = 0
+                    continue
+            if not flags:
+                # Clean timeout: either no writer yet, or a connected writer
+                # that is paused. Both mean "keep waiting" for the volume.
+                continue
+            if flags & (select.POLLHUP | select.POLLERR):
+                if self.awaiting_writer:
+                    # A writer opened and closed without sending any byte.
+                    self.eof = True
+                    continue
+                # Drain any final bytes the kernel still holds, then latch EOF.
+                try:
+                    tail = os.read(self.fd, AUDIT_FIFO_CHUNK)
+                except BlockingIOError:
+                    tail = b''
+                except OSError as exc:
+                    raise InvalidVolume(str(exc))
+                if tail:
+                    self.buffer.extend(tail)
+                    if self.offset >= AUDIT_FIFO_CHUNK:
+                        del self.buffer[:self.offset]
+                        self.offset = 0
+                    continue
+                self.eof = True
+
+    def _take(self, size):
+        self._fill(size)
+        start = self.offset
+        self.offset += size
+        return bytes(self.buffer[start:self.offset])
+
+    def _u8(self):
+        return self._take(1)[0]
+
+    def _u16(self):
+        return struct.unpack('<H', self._take(2))[0]
+
+    def _i32(self):
+        return struct.unpack('<i', self._take(4))[0]
+
+    def _u32(self):
+        return struct.unpack('<I', self._take(4))[0]
+
+    # ---- volume grammar ---------------------------------------------------------------
+
+    def parse(self):
+        if self._take(4) != AUDIT_MAGIC:
+            raise InvalidVolume('bad volume magic')
+        while True:
+            tag = self._u8()
+            if tag == ord('D'):
+                self._data_segment()
+            elif tag == ord('G'):
+                self._gap_segment()
+            elif tag == ord('E'):
+                return self._trailer()
+            else:
+                raise InvalidVolume('unknown segment tag')
+
+    def _data_segment(self):
+        count = self._u16()
+        if not 1 <= count <= MAX_VOLUME_SAMPLES:
+            raise InvalidVolume('sample count out of range')
+        if self.pairs + count > MAX_VOLUME_SAMPLES:
+            raise InvalidVolume('too many samples in volume')
+        if self.slots + count > MAX_VOLUME_SLOTS:
+            raise InvalidVolume('total slots over volume limit')
+        for _ in range(count):
+            raw = self._i32()
+            standard = self._i32()
+            if not -RAW_RANGE <= raw <= RAW_RANGE:
+                raise InvalidVolume('raw reading outside supported range')
+            if abs(standard) > MAX_STANDARD_READING:
+                raise InvalidVolume('standard reading outside supported range')
+            self.pairs += 1
+            self.slots += 1
+            if raw < 0:
+                self.negative += 1
+            else:
+                self.nonnegative += 1
+            # Ending an ordinary data segment does not break a run; only a
+            # gap segment or a non-exceeding sample resets the streak.
+            for index, (gain, bias, tolerance) in enumerate(self.profiles):
+                streak_length, first_slot, reached = self.streaks[index]
+                out_of_tolerance = abs(raw * gain + bias - standard) > tolerance
+                if out_of_tolerance:
+                    if streak_length == 0:
+                        first_slot = self.slots
+                    streak_length += 1
+                    if streak_length >= self.run and not reached:
+                        # Freeze the start slot of the first qualifying run;
+                        # later breaks never change the reported verdict.
+                        reached = True
+                    self.streaks[index] = [streak_length, first_slot, reached]
+                else:
+                    # A non-exceeding sample breaks the current run but keeps
+                    # any earlier qualifying run's start slot and verdict.
+                    self.streaks[index] = [0, first_slot, reached]
+
+    def _gap_segment(self):
+        empty = self._u32()
+        if empty == 0:
+            raise InvalidVolume('gap segment must declare a positive slot count')
+        if self.missing + empty > MAX_VOLUME_SLOTS or self.slots + empty > MAX_VOLUME_SLOTS:
+            raise InvalidVolume('total slots over volume limit')
+        self.missing += empty
+        self.slots += empty
+        # A declared outage breaks every current run, but a qualifying run
+        # already seen in the volume keeps its verdict and start slot.
+        for streak in self.streaks:
+            streak[0] = 0
+
+    def _trailer(self):
+        profile_index = self._u8()
+        total = self._u32()
+        if self.pairs < 1:
+            raise InvalidVolume('volume contains no reading pairs')
+        if not 0 <= profile_index < len(self.profiles):
+            raise InvalidVolume('trailer profile index out of range')
+        if total == 0 or total > MAX_VOLUME_SLOTS or total != self.slots:
+            raise InvalidVolume('trailer total does not match received slots')
+        self._expect_closed()
+        return self._decision(profile_index)
+
+    def _expect_closed(self):
+        # The contract requires the writer to shut the write end after the
+        # trailer. Any byte after E is an invalid volume; waiting for EOF also
+        # guarantees the reply is not emitted against a still-open device.
+        while True:
+            if self.offset < len(self.buffer):
+                raise InvalidVolume('trailing data after volume trailer')
+            if self.eof:
+                return
+            try:
+                self._fill(1)
+            except IncompleteVolume:
+                # A clean hang-up here is the required close, not truncation.
+                return
+
+    def _decision(self, profile_index):
+        _streak_length, first_run, reached = self.streaks[profile_index]
+        if reached:
+            decision = 'hold'
+            first = first_run
+        else:
+            first = None
+            if self.negative >= self.coverage and self.nonnegative >= self.coverage:
+                decision = 'release'
+            else:
+                decision = 'repeat'
+        return {
+            'volume': {
+                'profile': profile_index,
+                'pairs': self.pairs,
+                'missing': self.missing,
+            },
+            'decision': decision,
+            'first_run': first,
+        }
 
 
 class Worker:
@@ -226,6 +519,10 @@ class Normalizer:
         self.trial = None
         self.reservations = {}
         self.next_reserve_id = 1
+        # Only one LQ01 volume is ingested service-wide at a time. The flag is
+        # held only across FIFO setup/teardown; the blocking volume read runs
+        # without it so status/raw sessions are never stalled.
+        self.audit_busy = False
 
     def _spawn(self, revision, gain, bias, timeout=TIMEOUT):
         return Worker(self.entry, revision, gain, bias, timeout, on_spawn=self._track_worker)
@@ -264,6 +561,8 @@ class Normalizer:
             return self.reading(message)
         if 'reserve' in message:
             return self.reserve(session, message)
+        if 'audit_fifo' in message:
+            return self.audit(session, message)
         if message == {'status': True}:
             return self.status()
         return self.replace(message)
@@ -280,6 +579,44 @@ class Normalizer:
     def status(self):
         with self.lock:
             return {'revision': self.current.revision, 'worker_pid': self.current.process.pid}
+
+    # ---- LQ01 volume audit -------------------------------------------------------------
+
+    def audit(self, session, message):
+        validated = valid_audit_request(message)
+        if validated is None:
+            return {'error': 'invalid audit request'}
+        fifo_path, profiles, run, coverage = validated
+        if not readable_fifo(fifo_path):
+            return {'error': 'invalid audit request'}
+        with self.lock:
+            if self.audit_busy:
+                return {'error': 'audit busy'}
+            self.audit_busy = True
+        # Opened non-blocking so a missing writer can never stall the session;
+        # the parser polls the descriptor and EOF means the device closed.
+        try:
+            fd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            with self.lock:
+                self.audit_busy = False
+            return {'error': 'invalid audit request'}
+        try:
+            reader = VolumeReader(fd, profiles, run, coverage, session)
+            try:
+                return reader.parse()
+            except IncompleteVolume:
+                return {'error': 'incomplete volume'}
+            except InvalidVolume:
+                return {'error': 'invalid volume'}
+            except EOFError:
+                # The operator session disconnected while the volume was in
+                # flight; there is no receipt to send and the slot frees below.
+                return {'error': 'audit session closed'}
+        finally:
+            os.close(fd)
+            with self.lock:
+                self.audit_busy = False
 
     # ---- hot replacement -------------------------------------------------------------
 
