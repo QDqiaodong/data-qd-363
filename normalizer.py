@@ -1,6 +1,7 @@
 """Unix-socket front end for rolling replacement of acquisition workers."""
 import argparse
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -40,6 +41,23 @@ TICKET_START_KEY = 'capture_start'
 TICKET_RESULT_KEY = 'capture_result'
 TICKET_CANCEL_KEY = 'capture_cancel'
 CRASH_SPEC_RE = re.compile(r'^(?P<kind>capture|ack):(?P<num>\d+):(?P<phase>before|after)$')
+
+# Removable-medium vault (--vault A B C): erasure-coded frozen-window archive.
+# Every record is packed as raw i32 + revision i32 + corrected i64 (sequence
+# numbers are implicit in record order), the window image is split into two
+# halves, and the three media hold half-1, half-2 and their XOR, so any two
+# media rebuild the whole window.  One file per medium, rewritten in place:
+# at every request boundary (and after any SIGKILL) a medium holds at most one
+# image, well under the 6 KiB logical budget, temp files included.
+VAULT_FILE = 'vault.dat'
+VAULT_MAGIC = b'VLT1'
+VAULT_RECORD_SIZE = 16
+VAULT_MEDIA = 3
+VAULT_MEDIUM_LIMIT = 6 * 1024
+INT32_MIN = -(1 << 31)
+INT32_MAX = (1 << 31) - 1
+INT64_MIN = -(1 << 63)
+INT64_MAX = (1 << 63) - 1
 
 # Trusted-instrument volume audit over a local FIFO (audit_fifo request).
 AUDIT_MAGIC = b'LQ01'
@@ -918,6 +936,10 @@ class Store:
         self.tmp_path = self.dir / STORE_TMP_FILE
         self.crashes = [parse_crash_spec(spec) for spec in crash_specs]
         self.normalizer = normalizer
+        # Back-reference to the removable-medium vault in --vault mode; the
+        # archive ack path consults it so quota is only released once every
+        # pair of media can rebuild the exact window being confirmed.
+        self.vault = None
         self.lock = Lock()
         # Sequence numbers whose capture computation/commit is still in flight.
         self.inflight = set()
@@ -1056,6 +1078,14 @@ class Store:
     def _receipt(row):
         return {'seq': row['n'], 'raw': row['v'],
                 'revision': row['r'], 'corrected': row['c']}
+
+    def window_records_locked(self):
+        """The committed receipts of the open window. Caller holds self.lock."""
+        window = self.window
+        if window is None:
+            return []
+        base = self.archived_through
+        return self.records[window['f'] - base - 1:window['t'] - base]
 
     # ---- capture ---------------------------------------------------------------------
 
@@ -1375,6 +1405,15 @@ class Store:
             if window is not None and first == window['f'] and through == window['t']:
                 if window['d'] < window['t']:
                     return {'error': 'archive incomplete'}
+                vault = self.vault
+                if vault is not None:
+                    payload = _encode_window_payload(self.window_records_locked())
+                    if payload is None or not vault.protection_ok(
+                            (first, through), hashlib.sha256(payload).digest()):
+                        # Releasing the originals is only safe once every pair
+                        # of media can rebuild this exact window image; the
+                        # verdict uses whatever the media hold right now.
+                        return {'error': 'vault unprotected'}
                 # Durable archival commit: advance the watermark, release the
                 # whole window's quota and purge its receipts from the snapshot.
                 self.archived_through = through
@@ -1392,6 +1431,306 @@ class Store:
 
         self._crash_point('ack', committed_through, 'after')
         return {'archived_through': committed_through}
+
+
+# ---- removable-medium vault ---------------------------------------------------
+
+def _encode_window_payload(records):
+    """Pack window records into the deterministic vault byte image.
+
+    Each record is 16 bytes: raw (i32), revision (i32), corrected (i64), all
+    little-endian; sequence numbers are implicit in the record order.  Returns
+    None when a value exceeds what the medium format can represent.
+    """
+    payload = bytearray()
+    for row in records:
+        value, revision, corrected = row['v'], row['r'], row['c']
+        if type(value) is not int or not INT32_MIN <= value <= INT32_MAX:
+            return None
+        if type(revision) is not int or not INT32_MIN <= revision <= INT32_MAX:
+            return None
+        if type(corrected) is not int or not INT64_MIN <= corrected <= INT64_MAX:
+            return None
+        payload += struct.pack('<i', value)
+        payload += struct.pack('<i', revision)
+        payload += struct.pack('<q', corrected)
+    return bytes(payload)
+
+
+def _vault_file_bytes(window, part, data_hash, chunk):
+    """The exact on-medium image for one slot of one window."""
+    first, through = window
+    header = (VAULT_MAGIC
+              + struct.pack('<III', first, through, through - first + 1)
+              + bytes((part,))
+              + struct.pack('<I', len(chunk))
+              + data_hash)
+    body = header + chunk
+    return body + hashlib.sha256(body).digest()
+
+
+def _parse_vault_file(data):
+    """Parse one medium image; return its descriptor or None when invalid."""
+    fixed = len(VAULT_MAGIC) + 12 + 1 + 4 + 32
+    if len(data) < fixed + 32 or not data.startswith(VAULT_MAGIC):
+        return None
+    first, through, count = struct.unpack('<III', data[4:16])
+    part = data[16]
+    (chunk_len,) = struct.unpack('<I', data[17:21])
+    data_hash = data[21:fixed]
+    if len(data) != fixed + chunk_len + 32:
+        return None
+    if hashlib.sha256(data[:fixed + chunk_len]).digest() != data[fixed + chunk_len:]:
+        return None
+    if part >= VAULT_MEDIA or not 1 <= first <= through <= MAX_SEQ:
+        return None
+    if count != through - first + 1:
+        return None
+    # Every chunk (both halves and their XOR) spans exactly half the image.
+    if chunk_len != count * VAULT_RECORD_SIZE // 2:
+        return None
+    return {'f': first, 't': through, 'n': count, 'part': part,
+            'dhash': data_hash, 'chunk': data[fixed:fixed + chunk_len],
+            'raw': data}
+
+
+def _reconstruct_window(info_a, info_b):
+    """Rebuild the full window byte image from two medium descriptors."""
+    if info_a['dhash'] != info_b['dhash'] or info_a['part'] == info_b['part']:
+        return None
+    if info_a['n'] != info_b['n']:
+        return None
+    parts = {info_a['part']: info_a['chunk'], info_b['part']: info_b['chunk']}
+    first_half = parts.get(0)
+    second_half = parts.get(1)
+    parity = parts.get(2)
+    if first_half is not None and second_half is not None:
+        image = first_half + second_half
+    elif first_half is not None and parity is not None:
+        image = first_half + bytes(x ^ y for x, y in zip(parity, first_half))
+    elif second_half is not None and parity is not None:
+        image = bytes(x ^ y for x, y in zip(parity, second_half)) + second_half
+    else:
+        return None
+    if len(image) != info_a['n'] * VAULT_RECORD_SIZE:
+        return None
+    if hashlib.sha256(image).digest() != info_a['dhash']:
+        return None
+    return image
+
+
+class Vault:
+    """Erasure-coded removable-medium archive for one frozen window per group.
+
+    Three trusted local directories (``--vault A B C``) each hold at most one
+    file.  The window image is split into two halves; medium 0 holds the first
+    half, medium 1 the second, medium 2 their XOR, so any two media rebuild
+    the whole window.  Every request re-reads whatever the media hold right
+    now: a missing directory, a torn file or a swapped blank disk simply makes
+    that medium unusable for the request.  ``directories`` is None when the
+    service runs without --vault; the object still answers vault requests so
+    their error style stays consistent.
+    """
+
+    def __init__(self, directories, store=None):
+        self.dirs = directories
+        self.store = store
+        self.lock = Lock()
+
+    @classmethod
+    def is_vault_message(cls, message):
+        return isinstance(message, dict) and (
+            'archive_vault' in message or 'vault_page' in message)
+
+    def dispatch(self, message):
+        if 'archive_vault' in message:
+            return self.archive_vault(message)
+        if 'vault_page' in message:
+            return self.vault_page(message)
+        return {'error': 'invalid vault request'}
+
+    # ---- request validation ---------------------------------------------------
+
+    @staticmethod
+    def _window_spec(value):
+        if type(value) is not list or len(value) != 2:
+            return None
+        first, through = value
+        if type(first) is not int or type(through) is not int:
+            return None
+        if not 1 <= first <= through <= MAX_SEQ:
+            return None
+        return first, through
+
+    @staticmethod
+    def _page_spec(value):
+        if type(value) is not list or len(value) != 4:
+            return None
+        first, through, after, limit = value
+        if any(type(item) is not int for item in value):
+            return None
+        if not 1 <= first <= through <= MAX_SEQ:
+            return None
+        if not 1 <= limit <= MAX_ARCHIVE_PAGE:
+            return None
+        if not first - 1 <= after <= through:
+            return None
+        return first, through, after, limit
+
+    # ---- medium scanning and writing -------------------------------------------
+
+    def _slot_info(self, directory):
+        """The parsed medium image in one directory, or None when unusable."""
+        try:
+            data = (directory / VAULT_FILE).read_bytes()
+        except OSError:
+            return None
+        return _parse_vault_file(data)
+
+    def _media(self):
+        """One descriptor per configured medium (None for unusable ones)."""
+        if self.dirs is None:
+            return []
+        return [self._slot_info(directory) for directory in self.dirs]
+
+    def _write_medium(self, directory, content):
+        """Replace the medium image in place and verify the landed bytes.
+
+        The single file is rewritten in place (never via a full-size temp
+        copy) so the medium's quiescent footprint stays one image even when a
+        SIGKILL interrupts the write; a torn result fails its checksum and is
+        ignored until a later transfer rewrites it.
+        """
+        path = directory / VAULT_FILE
+        try:
+            with path.open('wb') as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            return False
+        try:
+            return path.read_bytes() == content
+        except OSError:
+            return False
+
+    # ---- archive_vault ---------------------------------------------------------
+
+    def archive_vault(self, message):
+        if set(message) != {'archive_vault'}:
+            return {'error': 'invalid vault request'}
+        window = self._window_spec(message['archive_vault'])
+        if window is None:
+            return {'error': 'invalid vault request'}
+        store = self.store
+        if store is None:
+            # A vault-only reviewer front end has no source window to move.
+            return {'error': 'unknown window'}
+        with store.lock:
+            current = store.window
+            if current is None or (current['f'], current['t']) != window:
+                return {'error': 'unknown window'}
+            records = store.window_records_locked()
+            payload = _encode_window_payload(records)
+            if payload is None:
+                # The window holds values the medium format cannot represent;
+                # media and source window are left untouched.
+                return {'error': 'vault unsupported'}
+            # The store lock is held across the transfer so the frozen window
+            # cannot be confirmed or otherwise change under the writes.
+            with self.lock:
+                return self._transfer_locked(window, payload)
+
+    def _transfer_locked(self, window, payload):
+        if self.dirs is None:
+            return {'error': 'vault unavailable'}
+        half = len(payload) // 2
+        chunks = (payload[:half], payload[half:],
+                  bytes(x ^ y for x, y in zip(payload[:half], payload[half:])))
+        data_hash = hashlib.sha256(payload).digest()
+        desired = [_vault_file_bytes(window, part, data_hash, chunk)
+                   for part, chunk in enumerate(chunks)]
+        media = self._media()
+        for info in media:
+            if info is None:
+                continue
+            if (info['f'], info['t']) != window or info['dhash'] != data_hash:
+                # A medium still bound to another window (or to a different
+                # image of this one) is never overwritten or mixed in.
+                return {'error': 'vault mismatch'}
+        good = 0
+        for index, directory in enumerate(self.dirs):
+            info = media[index]
+            if info is not None and info['raw'] == desired[index]:
+                # Idempotent resend: intact data stays and takes no extra share.
+                good += 1
+                continue
+            if self._write_medium(directory, desired[index]):
+                good += 1
+        if good == VAULT_MEDIA:
+            return {'vault': 'protected'}
+        if good == VAULT_MEDIA - 1:
+            return {'vault': 'degraded'}
+        return {'error': 'vault unavailable'}
+
+    # ---- vault_page --------------------------------------------------------------
+
+    def vault_page(self, message):
+        if set(message) != {'vault_page'}:
+            return {'error': 'invalid vault request'}
+        spec = self._page_spec(message['vault_page'])
+        if spec is None:
+            return {'error': 'invalid vault request'}
+        first, through, after, limit = spec
+        with self.lock:
+            media = [info for info in self._media()
+                     if info is not None and (info['f'], info['t']) == (first, through)]
+            if not media:
+                # Nothing here is bound to the requested window.
+                return {'error': 'unknown window'}
+            image = None
+            if len(media) >= 2:
+                for left in range(len(media)):
+                    for right in range(left + 1, len(media)):
+                        image = _reconstruct_window(media[left], media[right])
+                        if image is not None:
+                            break
+                    if image is not None:
+                        break
+            if image is None:
+                # Fewer than two media carry this window, or the pair at hand
+                # cannot rebuild the requested page.
+                return {'error': 'vault unavailable'}
+            rows = []
+            end = min(after + limit, through)
+            for seq in range(after + 1, end + 1):
+                offset = (seq - first) * VAULT_RECORD_SIZE
+                raw, revision, corrected = struct.unpack_from('<iiq', image, offset)
+                rows.append({'seq': seq, 'raw': raw,
+                             'revision': revision, 'corrected': corrected})
+            return {'rows': rows}
+
+    # ---- ack protection check ------------------------------------------------------
+
+    def protection_ok(self, window, data_hash):
+        """Whether every pair of media rebuilds exactly this window image."""
+        if self.dirs is None:
+            return False
+        with self.lock:
+            media = []
+            for directory in self.dirs:
+                info = self._slot_info(directory)
+                if (info is None or (info['f'], info['t']) != window
+                        or info['dhash'] != data_hash):
+                    return False
+                media.append(info)
+            return all(_reconstruct_window(media[i], media[j]) is not None
+                       for i, j in ((0, 1), (0, 2), (1, 2)))
 
 
 class Session(socketserver.BaseRequestHandler):
@@ -1414,6 +1753,7 @@ class Session(socketserver.BaseRequestHandler):
     def handle(self):
         normalizer = self.server.normalizer
         store = getattr(self.server, 'store', None)
+        vault = getattr(self.server, 'vault', None)
         batch = None
         prebuffer = b''
         while True:
@@ -1424,7 +1764,9 @@ class Session(socketserver.BaseRequestHandler):
                     normalizer.cancel_batch(batch)
                 return
             try:
-                if batch is None and store is not None and Store.is_store_message(message):
+                if batch is None and vault is not None and Vault.is_vault_message(message):
+                    reply = vault.dispatch(message)
+                elif batch is None and store is not None and Store.is_store_message(message):
                     reply = store.dispatch(message)
                 elif batch is None:
                     reply = normalizer.dispatch(message, self)
@@ -1490,6 +1832,9 @@ def main():
     parser.add_argument('--worker', type=Path, default=Path(__file__).with_name('worker.py'))
     parser.add_argument('--store', type=Path, default=None,
                         help='persistent directory for the capture/archive handoff mode')
+    parser.add_argument('--vault', nargs=3, metavar='DIR', default=None,
+                        help='three trusted removable-medium directories for the '
+                             'erasure-coded frozen-window vault')
     parser.add_argument('--crash-at', action='append', default=[], metavar='SPEC',
                         help='SIGKILL the front end at capture:N:before|after or ack:T:after; repeatable')
     args = parser.parse_args()
@@ -1498,6 +1843,14 @@ def main():
             parse_crash_spec(spec)
         except ValueError as exc:
             parser.error(str(exc))
+    vault_dirs = None
+    if args.vault is not None:
+        vault_dirs = [os.path.normpath(str(path)) for path in args.vault]
+        if any(not os.path.isabs(path) for path in vault_dirs):
+            parser.error('--vault directories must be absolute paths')
+        if len(set(vault_dirs)) != 3:
+            parser.error('--vault directories must be three different paths')
+        vault_dirs = [Path(path) for path in vault_dirs]
 
     # A restart may reuse the same socket path; the kernel leaves the bound
     # pathname behind after the previous process is killed or stopped.
@@ -1510,11 +1863,18 @@ def main():
         server.daemon_threads = True
         server.normalizer = Normalizer(args.worker)
         server.store = None
+        server.vault = None
         if args.store is not None:
             server.store = Store(args.store, args.crash_at, normalizer=server.normalizer)
             # Lets the hot-update path refuse calibration applications while a
             # revocable ticket is open or winding down.
             server.normalizer.store = server.store
+        if server.store is not None or vault_dirs is not None:
+            server.vault = Vault(vault_dirs, store=server.store)
+            if server.store is not None and vault_dirs is not None:
+                # Lets the archive ack path demand a fully protected window
+                # before it releases the originals and their quota.
+                server.store.vault = server.vault
 
         # serve_forever runs on a helper thread; the main thread waits for a
         # stop signal so Normalizer.close executes on the main thread and can

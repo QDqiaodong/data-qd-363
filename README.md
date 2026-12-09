@@ -39,6 +39,71 @@ Archive: `{"archive_open":true}` freezes the window from the earliest unarchived
 
 `test_store.py` drives the store over real subprocesses, including the crash/restart handoff, the 512-record boundary, page gaps and coexistence with verified trials and reserved batches. A separate black-box acceptance driver lives outside the repository at `/workspace/acceptance/run_acceptance.py` (with `run_edge.py` for the protocol edge matrix).
 
+## Removable-medium vault (`--vault A B C`)
+
+Paging a window out with `archive_page` does not by itself leave the receipts
+on media the lab can carry away, and `archive_ack` deletes the originals. With
+`--vault A B C` the front end erasure-codes each frozen window across three
+trusted local directories (one per removable medium), so the bench can review
+a transferred window with one medium absent and the archivist releases capture
+quota only once a single-disk loss cannot lose data:
+
+```sh
+python3 -B normalizer.py /tmp/vault.sock --store /tmp/store-dir --vault /mnt/a /mnt/b /mnt/c
+python3 -B normalizer.py /tmp/review.sock --vault /mnt/a /mnt/b /mnt/c   # independent reviewer
+```
+
+The three directories must be distinct absolute paths; the service starts even
+when they are absent, and media may be re-attached or swapped for blank disks
+between operations (the same path reappearing does not mean the same data is
+still there). Each group of three blank media serves one frozen window as
+defined by `archive_open`. A medium holds a single `vault.dat` image rewritten
+in place — never a full-size temp copy — so its logical footprint stays under
+6 KiB (temp files included) at every request boundary and after a SIGKILL. The
+window's records are packed 16 bytes each (raw i32, revision i32, corrected
+i64, sequence implicit); the image is split into two halves and the media hold
+half-1, half-2 and their XOR, so any two media rebuild the whole window. A
+full 512-record window needs about 4.1 KiB per medium. Windows whose actual
+`corrected` values (including custom `--worker` results) exceed the signed
+64-bit medium range are refused with `{"error":"vault unsupported"}` and leave
+media and source window untouched; the old capture value behavior is
+unchanged.
+
+`{"archive_vault":[F,T]}` transfers the current frozen window to the media.
+With no matching source window the answer is `{"error":"unknown window"}`. Two
+usable media already deliver the complete window (`{"vault":"degraded"}`); all
+three present with every pair able to rebuild the window is
+`{"vault":"protected"}`; other expectable medium I/O failures answer
+`{"error":"vault unavailable"}`. Resending the same window, restarting after a
+force-stop, or swapping in blank media all resume the transfer, and intact
+data on a medium takes no extra share. A transfer is not a page delivery of
+the original archive. A medium still bound to another window is never mixed
+in: `{"error":"vault mismatch"}`.
+
+`{"vault_page":[F,T,A,L]}` pages the window back with `archive_page`'s range,
+page length, order and receipt format, from any legal cursor, served by the
+source front end or an independent `--vault`-only front end alike — the review
+relies only on the media at hand. Fewer than two media holding valid data for
+the window, or a page the available pair cannot rebuild, answers
+`{"error":"vault unavailable"}`; a window the media do not hold answers
+`{"error":"unknown window"}`. Both new requests carry exactly their listed
+fields; malformed shapes or values answer `{"error":"invalid vault request"}`.
+
+On a vault-enabled source front end, `archive_ack` for the current window
+still requires full page delivery (`archive incomplete`), and additionally
+refuses with `{"error":"vault unprotected"}` whenever a medium is missing or
+any pair of media cannot rebuild the exact window — the window and its quota
+stay put, judged by the media content seen by that request. Once every pair
+rebuilds it, the ack commits durably and releases quota as before; a repeated
+ack of the most recently archived window still returns the original receipt.
+Without `--vault` the archive behavior is unchanged.
+
+`test_vault.py` drives the acceptance flow over real subprocesses: the
+degraded two-medium transfer paged from an independent front end, the upgrade
+to protected with a third blank medium, single-disk swaps, the ack crash
+handoff that releases quota exactly once, and reading the whole window back
+while losing one medium at a time.
+
 ## Trusted-instrument LQ01 volume audit (`audit_fifo`)
 
 An operator session can collect one full offline volume from a trusted local
